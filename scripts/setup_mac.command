@@ -82,7 +82,6 @@ cp "$UP/web/index.html" "$RUN/app/web/index.html" 2>/dev/null || true
 cp "$REPO_DIR/web/app.html" "$RUN/app/web/app.html" || die "UI 复制失败"
 
 say "应用 mac 适配补丁 ..."
-say "应用 mac 适配补丁 ..."
 for p in server-mac hongguo-mac; do
   ( cd "$RUN/app" && patch -p1 -s < "$REPO_DIR/scripts/patches/$p.patch" ) \
     && say "$p 补丁应用成功" || warn "$p 补丁未能完全应用(上游可能已更新), 功能可能受影响"
@@ -158,29 +157,51 @@ if [ ! -f "$RUN/app/config.json" ]; then
 CFG
 fi
 
-# ---------- 7. 壳 App: 优先下载 Release 产物, 失败则本地构建 ----------
-if [ ! -d "$ROOT/Hongguo.app" ]; then
-  say "下载已构建的 Hongguo.app ..."
-  if curl -fsSL "https://github.com/$ORIGIN_REPO/releases/latest/download/Hongguo.app.zip" -o "$ROOT/app.zip" 2>/dev/null; then
-    unzip -q "$ROOT/app.zip" -d "$ROOT" && rm -f "$ROOT/app.zip" || true
-  fi
-  if [ ! -d "$ROOT/Hongguo.app" ]; then
-    if command -v swiftc >/dev/null 2>&1; then
-      say "没有可用产物, 改为本地构建 (需要几秒) ..."
-      ( cd "$REPO_DIR/app" && bash build.sh ) || die "本地构建失败"
-      cp -R "$REPO_DIR/app/dist/Hongguo.app" "$ROOT/" || die "产物复制失败"
-    else
-      die "无法获取 Hongguo.app (下载失败且未安装 swiftc)。请安装 Xcode 命令行工具: xcode-select --install 后重跑。"
-    fi
-  fi
+# ---------- 7. 优先构建本地源码，只有缺少源码或编译器才下载 Release ----------
+if [ -f "$REPO_DIR/app/build.sh" ] && command -v swiftc >/dev/null 2>&1; then
+  say "从本地源码构建 Hongguo.app ..."
+  ( cd "$REPO_DIR/app" && bash build.sh ) || die "本地构建失败"
+  SOURCE_APP="$REPO_DIR/app/dist/Hongguo.app"
 else
-  say "Hongguo.app 已存在: $ROOT/Hongguo.app"
+  say "缺少源码或 swiftc，下载已构建的 Hongguo.app ..."
+  RELEASE_DIR="$(mktemp -d "$ROOT/release.XXXXXX")" || die "无法创建下载目录"
+  trap 'rm -rf "$RELEASE_DIR"' EXIT
+  curl -fsSL "https://github.com/$ORIGIN_REPO/releases/latest/download/Hongguo.app.zip" \
+    -o "$RELEASE_DIR/app.zip" || die "下载 Hongguo.app 失败"
+  unzip -q "$RELEASE_DIR/app.zip" -d "$RELEASE_DIR" || die "解压 Hongguo.app 失败"
+  SOURCE_APP="$RELEASE_DIR/Hongguo.app"
 fi
-# ad-hoc 签名产物无公证, 主动清掉隔离属性, 免去"右键打开"
-xattr -dr com.apple.quarantine "$ROOT/Hongguo.app" 2>/dev/null || true
+
+install_app() {
+  local target="$1" stage
+  stage="$(mktemp -d "$(dirname "$target")/.hongguo.XXXXXX")" || die "无法创建安装目录"
+  if ! ditto "$SOURCE_APP" "$stage/new.app" || [ ! -x "$stage/new.app/Contents/MacOS/Hongguo" ]; then
+    rm -rf "$stage"
+    die "应用包复制失败: $target"
+  fi
+  xattr -dr com.apple.quarantine "$stage/new.app" 2>/dev/null || true
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    mv "$target" "$stage/old.app" || die "不能替换 $target"
+  fi
+  if ! mv "$stage/new.app" "$target"; then
+    if [ -e "$stage/old.app" ]; then mv "$stage/old.app" "$target"; fi
+    die "安装失败: $target"
+  fi
+  rm -rf "$stage"
+  say "已安装: $target"
+}
+
+APP_PATH="$ROOT/Hongguo.app"
+install_app "$APP_PATH"
+if [ -w /Applications ]; then
+  APP_PATH="/Applications/红果短剧.app"
+  install_app "$APP_PATH"
+else
+  warn "没有 /Applications 写入权限，将启动用户目录中的应用"
+fi
 
 # ---------- 8. 完成 ----------
 say "✅ 安装完成: $ROOT"
-say "打开 App ..."
-open "$ROOT/Hongguo.app"
+say "打开 $APP_PATH ..."
+open "$APP_PATH" || die "应用启动失败"
 say "提示: App 会自动拉起后端并打开主界面; 退出 App 即同时退出后端服务。"

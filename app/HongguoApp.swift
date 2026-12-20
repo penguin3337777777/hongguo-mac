@@ -32,6 +32,7 @@ let kJavaBin: String = {
 enum Phase { case starting, ready, failed }
 
 final class AppState: ObservableObject {
+    @Published var isMiniMode = false
     @Published var phase: Phase = .starting
     @Published var statusText = "正在启动本地服务…"
     @Published var errorText = ""
@@ -213,6 +214,193 @@ final class ServiceManager {
     }
 }
 
+// MARK: - 小窗（仅切换原窗口，播放器和 WebView 始终不变）
+
+@MainActor
+final class MiniPlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    static let shared = MiniPlayer()
+    weak var webView: WKWebView?
+    private weak var window: NSWindow?
+
+    private struct NormalWindow {
+        let frame: NSRect
+        let behavior: NSWindow.CollectionBehavior
+        let style: NSWindow.StyleMask
+        let title: NSWindow.TitleVisibility
+        let transparent: Bool
+        let movable: Bool
+        let restorable: Bool
+        let buttons: [(NSButton, Bool)]
+    }
+
+    private var normal: NormalWindow?
+    private var preferred: [Bool: NSRect] = [:] // 竖屏、横屏分别记忆
+    private var portrait = true
+    private var initialFrame: NSRect?
+    private var pendingSize: NSSize?
+    private var mouseDown: NSEvent?
+    private var mouseMonitor: Any?
+
+    private override init() {
+        super.init()
+        // WKScriptMessageHandler 异步到达，保留本次按下的原始事件供 performDrag 使用。
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            self?.mouseDown = event.type == .leftMouseDown && event.window === self?.window ? event : nil
+            return event
+        }
+    }
+
+    func toggle() {
+        if appState.isMiniMode || pendingSize != nil { restore(); return }
+        webView?.evaluateJavaScript("window.toggleHongguoMini?.()")
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.protocol == "http",
+              origin.host == "127.0.0.1", origin.port == 8010,
+              message.webView === webView, let win = webView?.window,
+              let data = message.body as? [String: Any] else { return }
+        let action = data["action"] as? String
+        switch action {
+        case "enter", "resize":
+            if action == "resize" && !appState.isMiniMode && pendingSize == nil { return }
+            let width = data["width"] as? Double ?? 0
+            let height = data["height"] as? Double ?? 0
+            let size = width > 0 && height > 0 ? NSSize(width: width, height: height) : NSSize(width: 9, height: 16)
+            window = win
+            if win.styleMask.contains(.fullScreen) || pendingSize != nil {
+                if pendingSize == nil {
+                    NotificationCenter.default.addObserver(self, selector: #selector(leftFullScreen),
+                        name: NSWindow.didExitFullScreenNotification, object: win)
+                    pendingSize = size
+                    win.toggleFullScreen(nil)
+                } else { pendingSize = size }
+            } else { enter(win, size) }
+        case "exit": restore()
+        case "startDrag":
+            guard normal != nil, NSEvent.pressedMouseButtons & 1 != 0,
+                  let event = mouseDown ?? NSApp.currentEvent, event.window === win,
+                  event.type == .leftMouseDown || event.type == .leftMouseDragged else { return }
+            mouseDown = nil
+            win.performDrag(with: event)
+        default: break
+        }
+    }
+
+    @objc private func leftFullScreen() {
+        guard let win = window, let size = pendingSize else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: win)
+        pendingSize = nil
+        enter(win, size)
+    }
+
+    private func clamped(_ frame: NSRect, to screen: NSRect) -> NSRect {
+        let w = min(frame.width, screen.width), h = min(frame.height, screen.height)
+        return NSRect(x: min(max(frame.minX, screen.minX), screen.maxX - w),
+                      y: min(max(frame.minY, screen.minY), screen.maxY - h), width: w, height: h)
+    }
+
+    private func remember(_ win: NSWindow) {
+        if let initialFrame, win.frame != initialFrame { preferred[portrait] = win.frame }
+        initialFrame = nil
+    }
+
+    // SwiftUI 在布局更新时可能重新设置标题栏和全屏策略。
+    @objc private func applyMiniStyle() {
+        guard let win = window, let normal else { return }
+        let behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+        if win.collectionBehavior != behavior { win.collectionBehavior = behavior }
+        if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }
+        if !win.titlebarAppearsTransparent { win.titlebarAppearsTransparent = true }
+        if win.titleVisibility != .hidden { win.titleVisibility = .hidden }
+        if !win.isMovableByWindowBackground { win.isMovableByWindowBackground = true }
+        for (button, _) in normal.buttons where !button.isHidden { button.isHidden = true }
+        #if compiler(>=6.2)
+        if #available(macOS 26, *), let webView, webView.obscuredContentInsets.top != 0 {
+            webView.obscuredContentInsets = NSEdgeInsets()
+        }
+        #endif
+    }
+
+    private func enter(_ win: NSWindow, _ video: NSSize) {
+        let vertical = video.height > video.width
+        if normal == nil {
+            let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            normal = NormalWindow(frame: win.frame, behavior: win.collectionBehavior, style: win.styleMask,
+                title: win.titleVisibility, transparent: win.titlebarAppearsTransparent,
+                movable: win.isMovableByWindowBackground, restorable: win.isRestorable,
+                buttons: buttons.compactMap { win.standardWindowButton($0) }.map { ($0, $0.isHidden) })
+            win.isRestorable = false
+            appState.isMiniMode = true
+            NotificationCenter.default.addObserver(self, selector: #selector(windowClosing),
+                name: NSWindow.willCloseNotification, object: win)
+            NotificationCenter.default.addObserver(self, selector: #selector(applyMiniStyle),
+                name: NSWindow.didUpdateNotification, object: win)
+        } else {
+            guard portrait != vertical else { return }
+            remember(win)
+        }
+        portrait = vertical
+        // 等 SwiftUI 解除 .contentMinSize 的普通窗口限制后再缩小。
+        DispatchQueue.main.async { [weak self, weak win] in
+            guard let self, let win, self.normal != nil, self.portrait == vertical,
+                  let screen = (win.screen ?? NSScreen.main)?.visibleFrame else { return }
+            win.level = .floating
+            self.applyMiniStyle()
+            let minimum = NSSize(width: 180, height: 160)
+            win.minSize = minimum
+            win.contentMinSize = minimum
+            let ratio = video.width / video.height
+            let w = max(180, min(vertical ? 260 : 400, (screen.height - 40) * ratio))
+            let h = max(160, (w / ratio).rounded())
+            let corner = NSRect(x: screen.maxX - w - 20, y: screen.minY + 20, width: w, height: h)
+            win.setFrame(self.clamped(self.preferred[vertical] ?? corner, to: screen), display: true)
+            self.initialFrame = win.frame
+        }
+    }
+
+    @objc private func windowClosing() { restore(animated: false) }
+
+    func restore(animated: Bool = true) {
+        guard let win = window, normal != nil || pendingSize != nil else { return }
+        if pendingSize != nil {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: win)
+            pendingSize = nil
+        }
+        webView?.evaluateJavaScript("window.exitMini?.(false)")
+        guard let saved = normal else { return }
+        remember(win)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: win)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: win)
+        normal = nil
+        appState.isMiniMode = false
+        win.isRestorable = saved.restorable
+        win.level = .normal
+        win.collectionBehavior = saved.behavior
+        win.styleMask = saved.style
+        win.titlebarAppearsTransparent = saved.transparent
+        win.titleVisibility = saved.title
+        saved.buttons.forEach { $0.0.isHidden = $0.1 }
+        win.isMovableByWindowBackground = saved.movable
+        #if compiler(>=6.2)
+        if #available(macOS 26, *), let webView { webView.obscuredContentInsets = webView.safeAreaInsets }
+        #endif
+        win.minSize = NSSize(width: 960, height: 640)
+        win.contentMinSize = win.minSize
+        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: saved.frame.midX, y: saved.frame.midY)) } ?? win.screen
+        win.setFrame(clamped(saved.frame, to: screen?.visibleFrame ?? saved.frame), display: true, animate: animated)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        restore(animated: false)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        restore(animated: false)
+    }
+}
+
 // MARK: - WKWebView
 
 struct WebView: NSViewRepresentable {
@@ -221,7 +409,10 @@ struct WebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.mediaTypesRequiringUserActionForPlayback = []   // 允许自动连播
+        cfg.userContentController.add(MiniPlayer.shared, name: "hongguoMini")
         let wv = WKWebView(frame: .zero, configuration: cfg)
+        MiniPlayer.shared.webView = wv
+        wv.navigationDelegate = MiniPlayer.shared
         wv.allowsBackForwardNavigationGestures = true
         wv.load(URLRequest(url: url))
         return wv
@@ -282,12 +473,21 @@ struct ContentView: View {
 struct HongguoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
+    @ObservedObject private var state = appState
+
     var body: some Scene {
-        WindowGroup("红果短剧") {
+        Window("红果短剧", id: "main") {
             ContentView()
-                .frame(minWidth: 960, minHeight: 640)
+                .frame(minWidth: state.isMiniMode ? 180 : 960, minHeight: state.isMiniMode ? 160 : 640)
         }
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .windowSize) {
+                Button(state.isMiniMode ? "退出小窗" : "小窗播放") { MiniPlayer.shared.toggle() }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .disabled(state.phase != .ready)
+            }
+        }
     }
 }
 
@@ -300,6 +500,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appState.errorText = "服务在 40 秒内未就绪"
             }
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MiniPlayer.shared.restore(animated: false)
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
