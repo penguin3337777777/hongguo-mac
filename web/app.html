@@ -237,6 +237,36 @@
   .wtop .back { background: none; border: 0; color: #fff; cursor: pointer; display: grid; place-items: center; }
   .wtop .wt { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* 小窗与普通播放共用视频、进度条和播放控件。 */
+  #bmini { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 12px; }
+  @media (max-width: 1080px) {
+    .crow2 { gap: 7px; }
+    .watch .epdrawer { width: 260px; }
+  }
+  .mini-only { display: none; }
+  body.mini-mode { overflow: hidden; background: black; }
+  .mini-mode :is(.side, .top, .epdrawer, .wtop, .tm, .cspace, .speed-box, #bfull, .normal-only) { display: none; }
+  .mini-mode .main { margin: 0; }
+  .mini-mode .view { max-width: none; padding: 0; }
+  .mini-mode .watch { width: 100vw; height: 100vh; }
+  .mini-mode .mini-only { display: inline-flex; }
+  .mini-mode .mini-top {
+    position: absolute; inset: 0 0 auto; z-index: 8; align-items: center;
+    padding: 6px 9px 12px; color: white; font-size: 12px; user-select: none; -webkit-user-select: none;
+    background: linear-gradient(#000b, transparent); transition: opacity .2s;
+  }
+  #miniDrag { flex: 1; display: flex; align-items: center; gap: 6px; height: 30px; cursor: grab; }
+  #miniDrag::before { content: ''; width: 14px; height: 4px; border-block: 1px solid #fffc; }
+  .mini-top button { padding: 4px 9px; background: #ffffff26; font-size: 12px; }
+  .mini-mode .ctrl { padding: 16px 10px 7px; }
+  .mini-mode .crow2 { gap: 2px; justify-content: space-between; margin-top: 7px; }
+  .mini-mode .cbtn svg { width: 18px; height: 18px; }
+  .mini-mode .autoc { padding: 5px 7px; font-size: 12px; white-space: nowrap; }
+  .mini-mode .stage:not(:hover) :is(.mini-top, .ctrl),
+  .mini-mode .stage.hidecursor :is(.mini-top, .ctrl) { opacity: 0; pointer-events: none; }
+  .mini-mode .vload { padding: 12px; text-align: center; }
+  .mini-mode #toast { bottom: 72px; font-size: 12px; padding: 6px 9px; }
+
   /* ===== 历史/收藏列表 ===== */
   .hrow {
     display: flex; gap: 14px; background: #fff; border-radius: 12px; padding: 12px; margin-bottom: 12px;
@@ -341,6 +371,7 @@ async function api(path) {
 // 全局兜底: 未捕获的异步错误显示在页面上(避免静默卡在加载态)
 window.addEventListener('unhandledrejection', ev => {
   const e = ev.reason || {};
+  exitMini();
   const el = $('#view');
   if (el) el.innerHTML = `<div class="empty"><div class="big">⚠️</div>${esc(e.message || String(e))}
     <br><br><button class="ghost" onclick="location.reload()">重新加载</button></div>`;
@@ -585,7 +616,46 @@ async function vDetail(sid) {
 
 /* ================= 视图: 播放 ================= */
 const W = { sid: null, eps: [], meta: null, ep: 1, auto: true, speed: 1, saveT: null };
+const miniBridge = window.webkit?.messageHandlers?.hongguoMini;
+const inMini = () => document.body.classList.contains('mini-mode');
+const inPiP = v => document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture';
+
+function exitMini(notify = true) {
+  if (!inMini()) return;
+  document.body.classList.remove('mini-mode');
+  if ($('#bmini')) $('#bmini').title = '小窗播放 (P)';
+  if (notify) miniBridge?.postMessage({ action: 'exit' });
+}
+
+async function exitPiP(v) {
+  if (document.pictureInPictureElement === v) await document.exitPictureInPicture();
+  else if (v.webkitPresentationMode === 'picture-in-picture') v.webkitSetPresentationMode('inline');
+}
+
+window.toggleHongguoMini = async () => {
+  const v = $('#video');
+  if (inMini()) return exitMini();
+  if (!v || !location.hash.startsWith('#/watch/')) return toast('请先进入短剧播放页');
+  try {
+    if (inPiP(v)) return await exitPiP(v);
+    if (document.fullscreenElement) await document.exitFullscreen();
+    if (!v.isConnected) return;
+    $('#stage').classList.remove('fs', 'hidecursor');
+    $('#smenu').classList.remove('show');
+    if (miniBridge) {
+      miniBridge.postMessage({ action: 'enter', width: v.videoWidth, height: v.videoHeight });
+      document.body.classList.add('mini-mode');
+      $('#bmini').title = '还原 (Esc)';
+    } else if (document.pictureInPictureEnabled && v.requestPictureInPicture) {
+      await v.requestPictureInPicture();
+    } else if (v.webkitSupportsPresentationMode?.('picture-in-picture')) {
+      v.webkitSetPresentationMode('picture-in-picture');
+    } else toast('当前浏览器不支持小窗播放');
+  } catch { toast('无法切换小窗，请在视频加载后重试'); }
+};
+
 async function vWatch(sid, ep) {
+  const watchHash = location.hash;
   renderGtabs(true);
   const el = $('#view');
   el.innerHTML = loadingHTML;
@@ -596,8 +666,14 @@ async function vWatch(sid, ep) {
       eps = d.episodes; meta = d.meta;
       cache.eps[sid] = eps; (cache.meta = cache.meta || {})[sid] = meta;
     }
-    catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    catch (e) {
+      if (location.hash !== watchHash) return;
+      exitMini();
+      el.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      return;
+    }
   }
+  if (location.hash !== watchHash) return;
   W.title = (meta && meta.title) || ''; W.cover = (meta && meta.cover) || '';
   W.sid = sid; W.eps = eps; W.ep = Math.min(Math.max(1, ep|0), eps.length);
   const cur = eps[W.ep - 1] || eps[0];
@@ -605,6 +681,10 @@ async function vWatch(sid, ep) {
   <div class="watch">
     <div class="stage" id="stage">
       <video id="video" playsinline></video>
+      <div class="mini-only mini-top">
+        <div id="miniDrag" title="拖动小窗"><span id="miniEpisode"></span></div>
+        <button class="cbtn" onclick="exitMini()" title="退出小窗 (Esc)">还原</button>
+      </div>
       <div class="wtop">
         <button class="back" onclick="go('#/detail/${sid}')">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
@@ -621,13 +701,22 @@ async function vWatch(sid, ep) {
           <button class="cbtn" onclick="W.step(1)" title="下一集"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M15 6h2v12h-2zM5 6l8.5 6L5 18z"/></svg></button>
           <span class="tm" id="tm">0:00 / 0:00</span>
           <div class="cspace"></div>
-          <div style="position:relative">
+          <div class="speed-box" style="position:relative">
             <button class="spd" id="spd" onclick="W.speedMenu()">倍速</button>
             <div class="speedmenu" id="smenu">
               ${[2, 1.5, 1.25, 1, 0.75].map(s => `<div data-s="${s}" class="${s===1?'on':''}">${s}x</div>`).join('')}
             </div>
           </div>
-          <button class="autoc on" id="autoc" onclick="W.toggleAuto()">自动连播</button>
+          <button class="autoc" id="autoc" onclick="W.toggleAuto()" title="自动连播"><span class="normal-only">自动</span>连播</button>
+          <button class="cbtn" id="bmini" onclick="toggleHongguoMini()" title="小窗播放 (P)">
+            <svg class="normal-only" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="2" y="4" width="20" height="16" rx="3"/><rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor"/>
+            </svg>
+            <span class="normal-only">小窗</span>
+            <svg class="mini-only" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 10V3h7M3 3l8 8M21 14v7h-7m7 0-8-8"/>
+            </svg>
+          </button>
           <button class="cbtn" id="bfull" onclick="W.full()" title="全屏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/></svg></button>
         </div>
       </div>
@@ -646,7 +735,14 @@ async function vWatch(sid, ep) {
 
 W.bind = () => {
   const v = $('#video');
-  W.play = () => { v.paused ? v.play() : v.pause(); };
+  $('#miniDrag').addEventListener('mousedown', event => {
+    if (event.button !== 0 || !inMini()) return;
+    event.preventDefault();
+    miniBridge?.postMessage({ action: 'startDrag' });
+  });
+  $('#autoc').classList.toggle('on', W.auto);
+  $('#bplay').innerHTML = ICON_PLAY;
+  W.play = () => { v.paused ? v.play().catch(() => toast('暂时无法播放')) : v.pause(); };
   W.speedMenu = () => $('#smenu').classList.toggle('show');
   $('#smenu').addEventListener('click', e => {
     const d = e.target.closest('[data-s]'); if (!d) return;
@@ -659,7 +755,11 @@ W.bind = () => {
     W.auto = !W.auto; $('#autoc').classList.toggle('on', W.auto);
     toast(W.auto ? '自动连播已开启' : '自动连播已关闭', 1200);
   };
-  W.full = () => {   // 全屏: 优先 Fullscreen API, WKWebView 不支持时铺满窗口兜底
+  W.full = async () => {   // 全屏: 优先 Fullscreen API, WKWebView 不支持时铺满窗口兜底
+    if (inMini()) exitMini();
+    if (inPiP(v)) {
+      try { await exitPiP(v); } catch { return toast('请先退出画中画'); }
+    }
     const st = $('#stage');
     if (document.fullscreenElement) { document.exitFullscreen?.(); return; }
     if (st.classList.contains('fs')) return W.fsFallback();
@@ -673,13 +773,11 @@ W.bind = () => {
     st.classList.toggle('fs');
     toast(st.classList.contains('fs') ? '已铺满窗口，按 Esc 退出' : '已退出铺满', 1400);
   };
-  if (!W._escBound) {
-    W._escBound = true;
-    document.addEventListener('keydown', e => {   // Esc 退出铺满模式(原生全屏由系统处理)
-      if (e.key === 'Escape' && $('#stage')?.classList.contains('fs')) W.fsFallback();
-    });
-  }
-  v.addEventListener('dblclick', () => W.full());   // 双击画面切换全屏
+  v.addEventListener('dblclick', () => {
+    clearTimeout(W.clickTimer);
+    if (inMini()) exitMini();
+    else W.full();
+  });
   W.step = d => { const n = W.ep + d; if (n >= 1 && n <= W.eps.length) W.load(n); };
   W.pf = 0;   // 已触发预热的集号
   W.prefetch = () => {   // 临近结尾时让服务端提前下载+解密下一集, 切集零等待
@@ -692,6 +790,7 @@ W.bind = () => {
   };
   W.load = (n, first) => {
     W.ep = n; const e = W.eps[n-1];
+    $('#miniEpisode').textContent = `第${n}集`;
     $('#vload').style.display = 'flex';
     $('#vtip').textContent = `正在下载并解密 第${n}集 · 首次播放约需几秒`;
     $('#wtitle').textContent = (e.title && e.title.length > 40) ? e.title.slice(0, 40) + '…' : (e.title || `第${n}集`);
@@ -707,6 +806,9 @@ W.bind = () => {
   v.addEventListener('waiting', () => $('#vload').style.display = 'flex');
   v.addEventListener('playing', () => { $('#vload').style.display = 'none'; W.applyResume = false; });
   v.addEventListener('loadedmetadata', () => {
+    if (inMini() && v.isConnected) {
+      miniBridge?.postMessage({ action: 'resize', width: v.videoWidth, height: v.videoHeight });
+    }
     v.playbackRate = W.speed;
     const rec = hist.get(W.sid);
     if (rec && rec.ep === W.ep && rec.pos > 8 && rec.pos < v.duration - 12) {
@@ -742,8 +844,20 @@ W.bind = () => {
     bar.addEventListener('pointermove', mv); bar.addEventListener('pointerup', up);
   });
   // keyboard
+  if (W.key) document.removeEventListener('keydown', W.key);
   W.key = ev => {
-    if (ev.target.tagName === 'INPUT') return;
+    if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey ||
+        ev.target.isContentEditable || ev.target.closest?.('input, textarea, select')) return;
+    if (ev.key === 'Escape') {
+      if (inMini()) exitMini();
+      else if ($('#stage').classList.contains('fs')) W.fsFallback();
+      return;
+    }
+    if (ev.key.toLowerCase() === 'p') {
+      ev.preventDefault();
+      if (!ev.repeat) toggleHongguoMini();
+      return;
+    }
     if (ev.code === 'Space') { ev.preventDefault(); W.play(); }
     else if (ev.key === 'ArrowRight') v.currentTime += 5;
     else if (ev.key === 'ArrowLeft') v.currentTime -= 5;
@@ -753,14 +867,16 @@ W.bind = () => {
   let hideT;
   const stage = $('#stage');
   stage.addEventListener('click', ev => {
-    if (ev.target === v) W.play();
+    if (ev.target !== v) return;
+    clearTimeout(W.clickTimer);
+    if (ev.detail < 2) W.clickTimer = setTimeout(() => { if (v.isConnected) W.play(); }, 250);
   });
   stage.addEventListener('mousemove', () => {
     stage.classList.remove('hidecursor');
     clearTimeout(hideT);
     hideT = setTimeout(() => { if (!v.paused) stage.classList.add('hidecursor'); }, 2600);
   });
-  window.addEventListener('beforeunload', W.save);
+  stage.addEventListener('mouseenter', () => stage.classList.remove('hidecursor'));
 };
 W.save = finished => {
   const v = $('#video'); if (!v || !W.sid) return;
@@ -868,6 +984,17 @@ function switchGenre(g) {
 function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const [view, ...rest] = h.split('/');
+  if (W.key) {
+    document.removeEventListener('keydown', W.key);
+    W.key = null;
+    clearTimeout(W.clickTimer);
+    W.save();
+  }
+  if (view !== 'watch' || !rest[0]) {
+    exitMini();
+    const video = $('#video');
+    if (video && inPiP(video)) exitPiP(video).catch(() => {});
+  }
   document.querySelectorAll('.nav').forEach(n => n.classList.toggle('on', n.dataset.nav === view));
   window.scrollTo(0, 0);
   if (view === 'detail' && rest[0]) vDetail(rest[0]);
@@ -879,6 +1006,7 @@ function route() {
   else if (view === 'settings') vSettings();
   else vDiscover();
 }
+window.addEventListener('pagehide', () => { W.save(); exitMini(); });
 window.addEventListener('hashchange', route);
 route();
 </script>
