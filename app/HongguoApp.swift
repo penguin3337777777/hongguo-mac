@@ -357,6 +357,8 @@ final class MiniPlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             let corner = NSRect(x: screen.maxX - w - 20, y: screen.minY + 20, width: w, height: h)
             win.setFrame(self.clamped(self.preferred[vertical] ?? corner, to: screen), display: true)
             self.initialFrame = win.frame
+            // 等待这次 resize 的 SwiftUI 布局提交，再检查一次窗口属性。
+            DispatchQueue.main.async { self.applyMiniStyle() }
         }
     }
 
@@ -427,6 +429,10 @@ struct ContentView: View {
     @ObservedObject var state = appState
 
     var body: some View {
+        content.frame(minWidth: state.isMiniMode ? 180 : 960, minHeight: state.isMiniMode ? 160 : 640)
+    }
+
+    @ViewBuilder private var content: some View {
         switch state.phase {
         case .starting:
             VStack(spacing: 16) {
@@ -469,23 +475,29 @@ struct ContentView: View {
 
 // MARK: - App
 
+// 仅刷新菜单项和内容视图，避免重建 Scene 时 SwiftUI 重置窗口属性。
+private struct MiniWindowCommand: View {
+    @ObservedObject private var state = appState
+
+    var body: some View {
+        Button(state.isMiniMode ? "退出小窗" : "小窗播放") { MiniPlayer.shared.toggle() }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .disabled(state.phase != .ready)
+    }
+}
+
 @main
 struct HongguoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
-    @ObservedObject private var state = appState
-
     var body: some Scene {
         Window("红果短剧", id: "main") {
             ContentView()
-                .frame(minWidth: state.isMiniMode ? 180 : 960, minHeight: state.isMiniMode ? 160 : 640)
         }
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .windowSize) {
-                Button(state.isMiniMode ? "退出小窗" : "小窗播放") { MiniPlayer.shared.toggle() }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
-                    .disabled(state.phase != .ready)
+                MiniWindowCommand()
             }
         }
     }
